@@ -3,7 +3,8 @@
 
 using System;
 using System.Collections.Generic;
-using System.Text.RegularExpressions;
+using System.Globalization;
+using System.Linq;
 using System.Threading.Tasks;
 using LibreHardwareMonitor.Hardware;
 using VRCOSC.App.Utils;
@@ -21,8 +22,8 @@ public sealed class HardwareStatsProvider
         IsMemoryEnabled = true
     };
 
-    private readonly Regex hardwareIDRegex = new(".+/([0-9])");
-    private readonly Regex sensorIDRegex = new(".+/([0-9])/.+");
+    private readonly Dictionary<string, HardwareComponent> knownHardware = new();
+    private int auditedHardwareCount;
 
     public bool CanAcceptQueries { get; private set; }
 
@@ -39,6 +40,8 @@ public sealed class HardwareStatsProvider
     public void Shutdown() => Task.Run(() =>
     {
         CanAcceptQueries = false;
+        knownHardware.Clear();
+        auditedHardwareCount = 0;
         CPUs.Clear();
         GPUs.Clear();
         RAM = null;
@@ -48,37 +51,15 @@ public sealed class HardwareStatsProvider
 
     public Task Update() => Task.Run(() =>
     {
+        auditHardware();
+
         computer.Hardware.ForEach(hardware =>
         {
             updateHardware(hardware);
-            auditHardware(hardware);
 
-            hardware.Sensors.ForEach(sensor =>
-            {
-                var identifier = sensor.Identifier.ToString()!;
+            if (!knownHardware.TryGetValue(hardware.Identifier.ToString()!, out var component)) return;
 
-                if (identifier.Contains("ram", StringComparison.InvariantCultureIgnoreCase))
-                {
-                    RAM!.Update(sensor);
-                    return;
-                }
-
-                var sensorIdMatch = sensorIDRegex.Match(identifier);
-                if (!sensorIdMatch.Success) return;
-
-                var sensorId = int.Parse(sensorIdMatch.Groups[1].Value);
-
-                if (identifier.Contains("cpu", StringComparison.InvariantCultureIgnoreCase))
-                {
-                    CPUs[sensorId].Update(sensor);
-                    return;
-                }
-
-                if (identifier.Contains("gpu", StringComparison.InvariantCultureIgnoreCase))
-                {
-                    GPUs[sensorId].Update(sensor);
-                }
-            });
+            hardware.Sensors.ForEach(component.Update);
         });
     });
 
@@ -88,64 +69,124 @@ public sealed class HardwareStatsProvider
         hardware.SubHardware.ForEach(updateHardware);
     }
 
-    private void auditHardware(IHardware hardware)
+    private void auditHardware()
     {
-        var identifier = hardware.Identifier.ToString()!;
+        var hardwareCount = computer.Hardware.Count();
+        if (hardwareCount == auditedHardwareCount) return;
 
-        if (identifier.Contains("ram", StringComparison.InvariantCultureIgnoreCase))
+        auditedHardwareCount = hardwareCount;
+
+        var cpus = new List<(long SortKey, CPU Component)>();
+        var gpus = new List<(long SortKey, GPU Component)>();
+
+        computer.Hardware.ForEach(hardware =>
         {
-            RAM ??= new RAM
+            var identifier = hardware.Identifier.ToString()!;
+
+            if (!knownHardware.TryGetValue(identifier, out var component))
             {
-                // RAM doesn't provide a name
-                Name = string.Empty
-            };
-            return;
-        }
+                component = createComponent(hardware, identifier);
+                if (component is null) return;
 
-        var hardwareIDMatch = hardwareIDRegex.Match(identifier);
-        if (!hardwareIDMatch.Success) return;
+                knownHardware.Add(identifier, component);
+            }
 
-        var hardwareID = int.Parse(hardwareIDMatch.Groups[1].Value);
+            switch (component)
+            {
+                case CPU cpu:
+                    cpus.Add((getSortKey(identifier), cpu));
+                    break;
 
-        if (identifier.Contains("cpu", StringComparison.InvariantCultureIgnoreCase))
+                case GPU gpu:
+                    gpus.Add((getSortKey(identifier), gpu));
+                    break;
+
+                case RAM ram:
+                    RAM = ram;
+                    break;
+            }
+        });
+
+        index(CPUs, cpus);
+        index(GPUs, gpus);
+    }
+
+    /// <summary>
+    /// Intel GPUs are identified by their PCI device ID (/gpu-intel/0x56A0) instead of an ordinal,
+    /// so it's read as a number and <see cref="index{T}" /> turns the ordering back into an index
+    /// </summary>
+    private static long getSortKey(string identifier)
+    {
+        var segment = identifier[(identifier.LastIndexOf('/') + 1)..];
+
+        if (segment.StartsWith("0x", StringComparison.InvariantCultureIgnoreCase))
+            return long.TryParse(segment[2..], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var deviceID) ? deviceID : 0;
+
+        return long.TryParse(segment, NumberStyles.Integer, CultureInfo.InvariantCulture, out var ordinal) ? ordinal : 0;
+    }
+
+    private static void index<T>(Dictionary<int, T> destination, List<(long SortKey, T Component)> components)
+    {
+        destination.Clear();
+
+        var hardwareID = 0;
+        components.OrderBy(pair => pair.SortKey).ForEach(pair => destination.Add(hardwareID++, pair.Component));
+    }
+
+    private HardwareComponent? createComponent(IHardware hardware, string identifier)
+    {
+        switch (hardware.HardwareType)
         {
-            if (identifier.Contains("intel", StringComparison.InvariantCultureIgnoreCase))
-            {
-                CPUs.TryAdd(hardwareID, new IntelCPU
+            case HardwareType.Cpu:
+                if (identifier.Contains("intel", StringComparison.InvariantCultureIgnoreCase))
                 {
-                    Name = hardware.Name
-                });
-                return;
-            }
+                    return new IntelCPU
+                    {
+                        Name = hardware.Name
+                    };
+                }
 
-            if (identifier.Contains("amd", StringComparison.InvariantCultureIgnoreCase))
-            {
-                CPUs.TryAdd(hardwareID, new AMDCPU
+                if (identifier.Contains("amd", StringComparison.InvariantCultureIgnoreCase))
                 {
-                    Name = hardware.Name
-                });
-                return;
-            }
-        }
+                    return new AMDCPU
+                    {
+                        Name = hardware.Name
+                    };
+                }
 
-        if (identifier.Contains("gpu", StringComparison.InvariantCultureIgnoreCase))
-        {
-            if (identifier.Contains("nvidia", StringComparison.InvariantCultureIgnoreCase))
-            {
-                GPUs.TryAdd(hardwareID, new NvidiaGPU
-                {
-                    Name = hardware.Name
-                });
-                return;
-            }
+                return null;
 
-            if (identifier.Contains("amd", StringComparison.InvariantCultureIgnoreCase))
-            {
-                GPUs.TryAdd(hardwareID, new AMDGPU
+            case HardwareType.GpuNvidia:
+                return new NvidiaGPU
                 {
                     Name = hardware.Name
-                });
-            }
+                };
+
+            case HardwareType.GpuAmd:
+                return new AMDGPU
+                {
+                    Name = hardware.Name
+                };
+
+            case HardwareType.GpuIntel:
+                return new IntelGPU
+                {
+                    Name = hardware.Name
+                };
+
+            case HardwareType.Memory:
+                // virtual memory is also reported as memory hardware, and its sensors
+                // share names with system memory, so only accept system memory itself
+                if (identifier != "/ram") return null;
+
+                return new RAM
+                {
+                    // RAM doesn't provide a name
+                    Name = string.Empty
+                };
+
+            default:
+                return null;
         }
     }
 }

@@ -133,6 +133,10 @@ public class AMDGPU : GPU
 {
 }
 
+public class IntelGPU : GPU
+{
+}
+
 public class RAM : HardwareComponent
 {
     protected override SensorInfo LoadInfo => new(SensorType.Load, "Memory");
